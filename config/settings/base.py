@@ -158,13 +158,36 @@ REST_FRAMEWORK = {
     "EXCEPTION_HANDLER": "apps.common.exceptions.api_exception_handler",
 }
 CORS_ALLOW_CREDENTIALS = True
+_DEFAULT_DEV_PORTS = (
+    5173,
+    5174,
+    5175,
+    5176,
+    5177,
+    5178,
+    5179,
+    5180,
+    4173,
+    3000,
+    8000,
+)
+_DEFAULT_TRUSTED_ORIGINS = [
+    f"{proto}://{host}:{port}"
+    for proto in ("http", "https")
+    for host in ("localhost", "127.0.0.1")
+    for port in _DEFAULT_DEV_PORTS
+]
 CORS_ALLOWED_ORIGINS = env.list(
     "CORS_ALLOWED_ORIGINS",
-    default=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000"],
+    default=_DEFAULT_TRUSTED_ORIGINS,
 )
+CORS_ALLOWED_ORIGIN_REGEXES = [
+    r"^http://(localhost|127\.0\.0\.1):[0-9]+$",
+    r"^https://(localhost|127\.0\.0\.1):[0-9]+$",
+]
 CSRF_TRUSTED_ORIGINS = env.list(
     "CSRF_TRUSTED_ORIGINS",
-    default=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000"],
+    default=_DEFAULT_TRUSTED_ORIGINS,
 )
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"

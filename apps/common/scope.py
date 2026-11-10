@@ -19,12 +19,14 @@ def resolve_client_filter(request, prefix="client"):
         return Q(pk__in=[])
 
     if isinstance(user, APIClient):
+        if not prefix:
+            return Q(pk=user.pk)
         return Q(**{prefix: user})
 
     if isinstance(user, User):
         if user.is_staff:
             return Q()
-        owner_field = f"{prefix}__owner"
+        owner_field = f"{prefix}__owner" if prefix else "owner"
         return Q(**{owner_field: user})
 
     return Q(pk__in=[])
