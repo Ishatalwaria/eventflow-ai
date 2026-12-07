@@ -54,6 +54,16 @@ def _record(workflow, request, action, idempotency_key, detail):
     return log, created
 
 
+def _next_attempt_number(workflow, stage, direction):
+    latest = (
+        WorkflowAttempt.objects.filter(workflow=workflow, stage=stage, direction=direction)
+        .order_by("-attempt_number")
+        .values_list("attempt_number", flat=True)
+        .first()
+    )
+    return (latest or 0) + 1
+
+
 def publish_operator_task(task):
     encode_task(task)
     from apps.processing.adapters.kafka import BrokerUnavailable
@@ -98,8 +108,21 @@ def retry_workflow(*, workflow, request, idempotency_key, action=OperatorAuditLo
         .order_by("-started_at")
         .first()
     )
-    stage = failed.stage if failed else get_definition(workflow.workflow_type).first_stage
-    attempt_number = (failed.attempt_number + 1) if failed else 1
+    compensated = (
+        failed is not None
+        and WorkflowAttempt.objects.filter(
+            workflow=workflow,
+            direction=WorkflowAttempt.Direction.COMPENSATE,
+            started_at__gt=failed.started_at,
+        ).exists()
+    )
+    # Compensation undid the earlier stages (e.g. released inventory), so resuming at
+    # the failed stage would continue without them; start the saga over instead.
+    if failed is None or compensated:
+        stage = get_definition(workflow.workflow_type).first_stage
+    else:
+        stage = failed.stage
+    attempt_number = _next_attempt_number(workflow, stage, WorkflowAttempt.Direction.FORWARD)
     _transition(workflow, Workflow.State.QUEUED)
     workflow.finished_at = None
     workflow.current_stage = stage
@@ -175,7 +198,9 @@ def cancel_workflow(*, workflow, request, idempotency_key):
         _base_task(workflow),
         stage=chain[0],
         direction="compensate",
-        attempt_number=1,
+        attempt_number=_next_attempt_number(
+            workflow, chain[0], WorkflowAttempt.Direction.COMPENSATE
+        ),
         remaining=chain[1:],
         terminal_state=Workflow.State.CANCELLED,
     )

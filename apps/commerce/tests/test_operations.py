@@ -101,6 +101,117 @@ def test_cancel_active_workflow_releases_reservation(owner):
     assert InventoryReservation.objects.filter(workflow=workflow, status="RELEASED").count() == 1
 
 
+def _drive(task):
+    """Run a task and every follow-up task until the saga stops enqueueing work."""
+    decision = None
+    for _ in range(20):
+        decision = process_workflow_task(task)
+        if decision.action not in {"ENQUEUE_NEXT", "ENQUEUE_COMPENSATE"}:
+            return decision
+        task = decision.task
+    raise AssertionError("saga did not settle")
+
+
+@pytest.fixture
+def published(monkeypatch):
+    tasks = []
+    monkeypatch.setattr("apps.workflows.operations.publish_operator_task", tasks.append)
+    # Test transactions never commit, so run on_commit publishes immediately.
+    monkeypatch.setattr("apps.workflows.operations.transaction.on_commit", lambda fn: fn())
+    return tasks
+
+
+def _failed_payment_workflow(owner):
+    _event, workflow, task = create_workflow(payment_method_token="fail_card", on_hand=2)
+    workflow.event.client.owner = owner
+    workflow.event.client.save(update_fields=["owner"])
+    _drive(task)
+    workflow.refresh_from_db()
+    assert workflow.state == Workflow.State.FAILED
+    return workflow
+
+
+def _stock(workflow):
+    from apps.commerce.models import InventoryItem
+
+    return InventoryItem.objects.get(product__client=workflow.event.client)
+
+
+def test_retried_declined_payment_fails_again_instead_of_sticking(owner, published):
+    workflow = _failed_payment_workflow(owner)
+    response = _client_for(owner).post(
+        f"/api/v1/workflows/{workflow.id}/retry", HTTP_IDEMPOTENCY_KEY="retry-stuck-1"
+    )
+    assert response.status_code == 200
+    (task,) = published
+    assert task["stage"] == "validate_order"  # compensation undid earlier stages
+
+    _drive(task)
+    workflow.refresh_from_db()
+    assert workflow.state == Workflow.State.FAILED
+    assert not InventoryReservation.objects.filter(workflow=workflow, status="RESERVED").exists()
+    assert _stock(workflow).reserved == 0
+    releases = WorkflowAttempt.objects.filter(
+        workflow=workflow, stage="release_inventory", direction="compensate"
+    )
+    assert sorted(releases.values_list("attempt_number", flat=True)) == [1, 2]
+
+
+def test_retry_after_compensation_reserves_and_consumes_stock(owner, published):
+    from apps.commerce.models import Order
+
+    workflow = _failed_payment_workflow(owner)
+    Order.objects.filter(workflow=workflow).update(payment_method_token="ok_card")
+    _client_for(owner).post(
+        f"/api/v1/workflows/{workflow.id}/retry", HTTP_IDEMPOTENCY_KEY="retry-fixed-card"
+    )
+    _drive(published[0])
+
+    workflow.refresh_from_db()
+    assert workflow.state == Workflow.State.SUCCEEDED
+    stock = _stock(workflow)
+    assert (stock.on_hand, stock.reserved) == (1, 0)
+    assert InventoryReservation.objects.filter(workflow=workflow, status="CONSUMED").count() == 1
+
+
+def test_cancel_after_earlier_compensation_finishes(owner, published):
+    workflow = _failed_payment_workflow(owner)
+    api = _client_for(owner)
+    api.post(f"/api/v1/workflows/{workflow.id}/retry", HTTP_IDEMPOTENCY_KEY="retry-then-cancel")
+    validated = process_workflow_task(published[0])
+    process_workflow_task(validated.task)  # reserve_inventory again
+    assert InventoryReservation.objects.filter(workflow=workflow, status="RESERVED").exists()
+
+    response = api.post(f"/api/v1/workflows/{workflow.id}/cancel", HTTP_IDEMPOTENCY_KEY="cancel-2")
+    assert response.status_code == 200
+    _drive(published[1])
+
+    workflow.refresh_from_db()
+    assert workflow.state == Workflow.State.CANCELLED
+    assert _stock(workflow).reserved == 0
+
+
+def test_redelivered_compensation_is_not_run_twice(owner, published):
+    workflow = _failed_payment_workflow(owner)
+    _client_for(owner).post(
+        f"/api/v1/workflows/{workflow.id}/retry", HTTP_IDEMPOTENCY_KEY="retry-redeliver"
+    )
+    task, compensations = published[0], []
+    for _ in range(20):
+        decision = process_workflow_task(task)
+        if decision.action != "ENQUEUE_NEXT" and decision.action != "ENQUEUE_COMPENSATE":
+            break
+        if decision.action == "ENQUEUE_COMPENSATE":
+            compensations.append(decision.task)
+        task = decision.task
+    attempts_before = WorkflowAttempt.objects.filter(workflow=workflow).count()
+
+    assert process_workflow_task(compensations[-1]).action == "ACK"
+    assert WorkflowAttempt.objects.filter(workflow=workflow).count() == attempts_before
+    workflow.refresh_from_db()
+    assert workflow.state == Workflow.State.FAILED
+
+
 def test_replenishment_workflow_increases_stock():
     from datetime import UTC, datetime
 

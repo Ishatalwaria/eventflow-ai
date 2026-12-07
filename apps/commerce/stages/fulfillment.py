@@ -23,13 +23,20 @@ def reserve_inventory(*, workflow, payload, attempt_number, direction):
             "Inventory validation is temporarily unavailable.",
         )
     order = Order.objects.select_related("client").get(workflow=workflow)
+    # After a compensation released this workflow's stock, a retried run must take a
+    # fresh reservation rather than reuse the released one; the first run keeps the
+    # original key.
+    released = InventoryReservation.objects.filter(
+        workflow=workflow, status=InventoryReservation.Status.RELEASED
+    ).count()
+    suffix = f":{released}" if released else ""
     for item in payload["items"]:
         inventory.reserve_stock(
             order=order,
             workflow=workflow,
             sku=item["sku"],
             quantity=item["quantity"],
-            idempotency_key=f"reserve:{workflow.id}:{item['sku']}",
+            idempotency_key=f"reserve:{workflow.id}:{item['sku']}{suffix}",
         )
     orders.set_order_status(order, Order.Status.RESERVED)
     return {"reserved_lines": len(payload["items"])}

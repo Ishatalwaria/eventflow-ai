@@ -111,6 +111,23 @@ def _build_task(base, *, stage, direction, attempt_number, remaining=None, termi
     return task
 
 
+def _next_attempt_number(workflow, stage, direction, *, before):
+    """Number a stage's next run after any earlier runs (retries, cancels).
+
+    Only attempts started before the triggering attempt count, so a redelivered
+    task always derives the same number and is still caught as a duplicate.
+    """
+    latest = (
+        WorkflowAttempt.objects.filter(
+            workflow=workflow, stage=stage, direction=direction, started_at__lt=before
+        )
+        .order_by("-attempt_number")
+        .values_list("attempt_number", flat=True)
+        .first()
+    )
+    return (latest or 0) + 1
+
+
 def _record_lifecycle(
     workflow,
     event_type,
@@ -180,7 +197,9 @@ def _decision_for_existing(task, attempt, workflow):
                         task,
                         stage=nxt,
                         direction="compensate",
-                        attempt_number=1,
+                        attempt_number=_next_attempt_number(
+                            workflow, nxt, "compensate", before=attempt.started_at
+                        ),
                         remaining=remaining[1:],
                         terminal_state=task.get("terminal_state") or Workflow.State.FAILED,
                     ),
@@ -190,7 +209,14 @@ def _decision_for_existing(task, attempt, workflow):
         if nxt:
             return ProcessingDecision(
                 "ENQUEUE_NEXT",
-                _build_task(task, stage=nxt, direction="forward", attempt_number=1),
+                _build_task(
+                    task,
+                    stage=nxt,
+                    direction="forward",
+                    attempt_number=_next_attempt_number(
+                        workflow, nxt, "forward", before=attempt.started_at
+                    ),
+                ),
             )
         return ProcessingDecision("ACK", task)
     if attempt.outcome == WorkflowAttempt.Outcome.RETRYING:
@@ -225,7 +251,9 @@ def _decision_for_existing(task, attempt, workflow):
                         task,
                         stage=chain[0],
                         direction="compensate",
-                        attempt_number=1,
+                        attempt_number=_next_attempt_number(
+                            workflow, chain[0], "compensate", before=attempt.started_at
+                        ),
                         remaining=chain[1:],
                         terminal_state=task.get("terminal_state") or Workflow.State.FAILED,
                     ),
@@ -336,7 +364,9 @@ def _process_validated_task(task):
                         task,
                         stage=remaining[0],
                         direction="compensate",
-                        attempt_number=1,
+                        attempt_number=_next_attempt_number(
+                            workflow, remaining[0], "compensate", before=attempt.started_at
+                        ),
                         remaining=remaining[1:],
                         terminal_state=task.get("terminal_state") or Workflow.State.FAILED,
                     )
@@ -354,7 +384,12 @@ def _process_validated_task(task):
                 if nxt:
                     action = "ENQUEUE_NEXT"
                     follow_task = _build_task(
-                        task, stage=nxt, direction="forward", attempt_number=1
+                        task,
+                        stage=nxt,
+                        direction="forward",
+                        attempt_number=_next_attempt_number(
+                            workflow, nxt, "forward", before=attempt.started_at
+                        ),
                     )
                     result_state = Workflow.State.QUEUED
                 else:
@@ -376,7 +411,9 @@ def _process_validated_task(task):
                     task,
                     stage=chain[0],
                     direction="compensate",
-                    attempt_number=1,
+                    attempt_number=_next_attempt_number(
+                        workflow, chain[0], "compensate", before=attempt.started_at
+                    ),
                     remaining=chain[1:],
                     terminal_state=terminal,
                 )
