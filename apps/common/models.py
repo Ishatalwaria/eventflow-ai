@@ -32,3 +32,17 @@ class APIClient(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.pk})"
+
+
+class AuthRateWindow(models.Model):
+    """Fixed-window request counter shared by every API process."""
+
+    scope = models.CharField(max_length=40)
+    ident = models.CharField(max_length=64)
+    window_started_at = models.DateTimeField()
+    request_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["scope", "ident"], name="auth_rate_window_unique")
+        ]

@@ -52,6 +52,10 @@ env = environ.Env(
     INCIDENT_LLM_MAX_ATTEMPTS=(int, 2),
     INCIDENT_LLM_RETRY_DELAY_SECONDS=(float, 0.25),
     INCIDENT_SUMMARY_RATE_LIMIT=(int, 5),
+    AUTH_RATE_LIMIT=(str, "20/minute"),
+    NUM_PROXIES=(int, 0),
+    CORS_ALLOWED_ORIGINS=(list, []),
+    CSRF_TRUSTED_ORIGINS=(list, []),
 )
 environ.Env.read_env(BASE_DIR / ".env")
 
@@ -154,18 +158,18 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_PAGINATION_CLASS": "apps.common.pagination.BoundedPageNumberPagination",
     "DEFAULT_THROTTLE_CLASSES": [],
-    "DEFAULT_THROTTLE_RATES": {"incident-summary": "5/hour", "auth": "20/minute"},
+    "DEFAULT_THROTTLE_RATES": {"incident-summary": "5/hour", "auth": env("AUTH_RATE_LIMIT")},
+    # Client IPs come from REMOTE_ADDR unless this many trusted proxies append
+    # X-Forwarded-For; trusting the header blindly would let callers spoof it.
+    "NUM_PROXIES": env("NUM_PROXIES"),
     "EXCEPTION_HANDLER": "apps.common.exceptions.api_exception_handler",
 }
 CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOWED_ORIGINS = env.list(
-    "CORS_ALLOWED_ORIGINS",
-    default=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000"],
-)
-CSRF_TRUSTED_ORIGINS = env.list(
-    "CSRF_TRUSTED_ORIGINS",
-    default=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000"],
-)
+# Credentialed cross-origin access is opt-in: only origins listed in the environment.
+# Local development adds its localhost origins in settings/local.py.
+CORS_ALLOWED_ORIGINS = env("CORS_ALLOWED_ORIGINS")
+CORS_ALLOWED_ORIGIN_REGEXES = []
+CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS")
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 SESSION_COOKIE_SECURE = not DEBUG

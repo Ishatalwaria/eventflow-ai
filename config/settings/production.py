@@ -1,4 +1,5 @@
 import re
+from urllib.parse import urlsplit
 
 from .base import *  # noqa: F403
 
@@ -75,6 +76,14 @@ for server in KAFKA_BOOTSTRAP_SERVERS.split(","):  # noqa: F405
     kafka_hosts.append(match.group(1).strip("[]"))
 if any(_is_local_host(host) for host in kafka_hosts):
     raise RuntimeError("Production Kafka must use non-local broker hosts")
+
+for origin in [*CORS_ALLOWED_ORIGINS, *CSRF_TRUSTED_ORIGINS]:  # noqa: F405
+    parsed_origin = urlsplit(origin)
+    if parsed_origin.scheme != "https" or _is_local_host(parsed_origin.hostname or "localhost"):
+        raise RuntimeError(
+            "Production CORS_ALLOWED_ORIGINS and CSRF_TRUSTED_ORIGINS must be non-local https"
+        )
+CORS_ALLOWED_ORIGIN_REGEXES = []
 
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SESSION_COOKIE_SECURE = True

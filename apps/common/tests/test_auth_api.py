@@ -5,6 +5,7 @@ from django.contrib.auth import get_user_model
 from rest_framework.test import APIClient
 
 from apps.common.models import APIClient as MachineClient
+from apps.common.throttles import AuthRateThrottle
 from apps.events.models import Event
 
 User = get_user_model()
@@ -271,3 +272,67 @@ def test_cross_tenant_isolation_for_human_users(auth_client, test_user, other_us
     results = bob_events.json()["results"]
     assert len(results) == 1
     assert results[0]["idempotency_key"] == "bob-key-1"
+
+
+def _limit_auth_rate(monkeypatch, rate):
+    monkeypatch.setattr(
+        AuthRateThrottle, "THROTTLE_RATES", {**AuthRateThrottle.THROTTLE_RATES, "auth": rate}
+    )
+
+
+@pytest.mark.django_db
+def test_login_is_rate_limited_per_ip(auth_client, test_user, monkeypatch):
+    _limit_auth_rate(monkeypatch, "3/minute")
+    for _ in range(3):
+        response = auth_client.post(
+            "/api/v1/auth/login",
+            {"username": test_user.email, "password": "WrongPassword"},
+            format="json",
+        )
+        assert response.status_code == 401
+
+    blocked = auth_client.post(
+        "/api/v1/auth/login",
+        {"username": test_user.email, "password": "ValidPassword123!"},
+        format="json",
+    )
+    assert blocked.status_code == 429
+    assert int(blocked["Retry-After"]) > 0
+
+    # Another address keeps its own budget.
+    other_ip = APIClient(REMOTE_ADDR="203.0.113.7").post(
+        "/api/v1/auth/login",
+        {"username": test_user.email, "password": "ValidPassword123!"},
+        format="json",
+    )
+    assert other_ip.status_code == 200
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/api/v1/auth/register", {}),
+        ("/api/v1/auth/password-reset", {"email": "alice@example.com"}),
+        ("/api/v1/auth/password-reset/confirm", {}),
+    ],
+)
+def test_other_auth_endpoints_are_rate_limited(auth_client, monkeypatch, path, body):
+    _limit_auth_rate(monkeypatch, "1/minute")
+    assert auth_client.post(path, body, format="json").status_code != 429
+    assert auth_client.post(path, body, format="json").status_code == 429
+
+
+@pytest.mark.django_db
+def test_rate_limit_ignores_spoofed_forwarded_for(auth_client, test_user, monkeypatch):
+    _limit_auth_rate(monkeypatch, "2/minute")
+    statuses = [
+        auth_client.post(
+            "/api/v1/auth/password-reset",
+            {"email": test_user.email},
+            format="json",
+            HTTP_X_FORWARDED_FOR=f"198.51.100.{n}",
+        ).status_code
+        for n in range(3)
+    ]
+    assert statuses == [200, 200, 429]

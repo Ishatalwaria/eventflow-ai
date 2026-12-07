@@ -2,6 +2,8 @@
 
 from django.db import IntegrityError, transaction
 
+from apps.processing.errors import PermanentProcessingError
+
 from .models import Order, OrderLine, Product, ReplenishmentRequest
 
 
@@ -11,23 +13,41 @@ def create_order_from_event(*, event, workflow, payload):
     if existing is not None:
         return existing
 
+    existing_order = Order.objects.filter(
+        client=event.client, external_order_id=payload["order_id"]
+    ).first()
+    if existing_order is not None:
+        if existing_order.event_id == event.id:
+            return existing_order
+        raise PermanentProcessingError(
+            "DUPLICATE_ORDER_ID",
+            f"An order with external ID '{payload['order_id']}' already exists.",
+        )
+
     token = payload.get("payment_method_token") or "ok_card"
     if not isinstance(token, str):
         token = "ok_card"
 
     try:
-        order = Order.objects.create(
-            client=event.client,
-            event=event,
-            workflow=workflow,
-            external_order_id=payload["order_id"],
-            currency=payload["currency"],
-            total_minor_units=payload["total_minor_units"],
-            payment_method_token=token[:128],
-            status=Order.Status.PENDING,
-        )
-    except IntegrityError:
-        return Order.objects.get(event=event)
+        with transaction.atomic():
+            order = Order.objects.create(
+                client=event.client,
+                event=event,
+                workflow=workflow,
+                external_order_id=payload["order_id"],
+                currency=payload["currency"],
+                total_minor_units=payload["total_minor_units"],
+                payment_method_token=token[:128],
+                status=Order.Status.PENDING,
+            )
+    except IntegrityError as exc:
+        order = Order.objects.filter(event=event).first()
+        if order is not None:
+            return order
+        raise PermanentProcessingError(
+            "DUPLICATE_ORDER_ID",
+            f"An order with external ID '{payload['order_id']}' already exists.",
+        ) from exc
 
     for item in payload["items"]:
         product = Product.objects.filter(client=event.client, sku=item["sku"], active=True).first()
