@@ -16,6 +16,7 @@ from rest_framework.views import APIView
 
 from apps.common.models import APIClient
 from apps.common.services import create_api_client, revoke_api_client
+from apps.common.throttles import AuthRateThrottle
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -39,6 +40,7 @@ class CSRFView(APIView):
 
 class RegisterView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [AuthRateThrottle]
 
     @extend_schema(
         summary="Register User",
@@ -153,6 +155,7 @@ class RegisterView(APIView):
 
 class LoginView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [AuthRateThrottle]
 
     @extend_schema(
         summary="User Login",
@@ -284,6 +287,7 @@ class CurrentUserView(APIView):
 
 class PasswordResetRequestView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [AuthRateThrottle]
 
     def post(self, request):
         email = str(request.data.get("email", "")).strip().lower()
@@ -307,6 +311,7 @@ class PasswordResetRequestView(APIView):
 
 class PasswordResetConfirmView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [AuthRateThrottle]
 
     def post(self, request):
         data = request.data or {}
