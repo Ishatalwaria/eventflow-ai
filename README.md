@@ -3,9 +3,9 @@
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
 [![Django 6.1](https://img.shields.io/badge/django-6.1-green.svg)](https://www.djangoproject.com/)
 [![React 19](https://img.shields.io/badge/react-19-61dafb.svg)](https://react.dev/)
-[![Kafka](https://img.shields.io/badge/Apache_Kafka-3.9-black.svg)](https://kafka.apache.org/)
-[![RabbitMQ](https://img.shields.io/badge/RabbitMQ-3.13-orange.svg)](https://www.rabbitmq.com/)
-[![ClickHouse](https://img.shields.io/badge/ClickHouse-24.8-yellow.svg)](https://clickhouse.com/)
+[![Kafka](https://img.shields.io/badge/Apache_Kafka-4.3-black.svg)](https://kafka.apache.org/)
+[![RabbitMQ](https://img.shields.io/badge/RabbitMQ-4.2-orange.svg)](https://www.rabbitmq.com/)
+[![ClickHouse](https://img.shields.io/badge/ClickHouse-25.12-yellow.svg)](https://clickhouse.com/)
 [![License](https://img.shields.io/badge/license-Proprietary-lightgrey.svg)](#project-notice--licensing)
 
 **EventFlow AI** is a production-grade, event-driven workflow orchestration and operational intelligence platform. It combines transactional event ingestion, guaranteed at-least-once message delivery via a PostgreSQL transactional outbox, dual-broker routing (Apache Kafka + RabbitMQ), real-time lifecycle analytics in ClickHouse, and an evidence-grounded AI incident investigation engine.
@@ -71,7 +71,7 @@ For complete technical specifications, see:
 - **Evidence-Grounded AI Incident Assistant:**
   - Automated root-cause investigation for `FAILED` or `DEAD_LETTERED` workflows.
   - Assembles a bounded 24-hour sanitized evidence window (attempts, log codes; zero raw payload data).
-  - Integrates with **Google Gemini** (`gemini-3.5-flash-lite` with automatic fallback), **OpenAI** (`gpt-4o-mini`), or a deterministic local mock provider.
+  - Integrates with **Google Gemini** (`gemini-3.5-flash-lite`, with a configurable fallback model on timeout), **OpenAI** (`gpt-4.1-mini`), or a deterministic local mock provider.
   - Enforces strict structured output validation: all claims and hypotheses must cite verifiable evidence IDs from the supplied context.
   - Strictly read-only: the assistant cannot mutate state, replay events, or execute commands.
 - **Comprehensive Observability:**
@@ -87,11 +87,11 @@ For complete technical specifications, see:
 | Layer | Technologies |
 |---|---|
 | **Backend Framework** | Python 3.12, Django 6.1, Django REST Framework, drf-spectacular (OpenAPI 3.0.3) |
-| **Primary Database** | PostgreSQL 16 (Transactional source of truth, Outbox, Identity, Workflows) |
-| **Event Streaming** | Apache Kafka 3.9 (KRaft mode, durable domain and lifecycle event topics) |
-| **Task Queue & Broker** | RabbitMQ 3.13 (Quorum task queues, TTL retry queues, Dead-letter exchange) |
-| **Analytics Engine** | ClickHouse 24.8 (`ReplacingMergeTree`, high-throughput lifecycle aggregation) |
-| **AI / LLM Integration** | Google Gemini API (`gemini-3.5-flash-lite`), OpenAI API (`gpt-4o-mini`), Mock provider |
+| **Primary Database** | PostgreSQL 16.6 (Transactional source of truth, Outbox, Identity, Workflows) |
+| **Event Streaming** | Apache Kafka 4.3.2 (KRaft mode, durable domain and lifecycle event topics) |
+| **Task Queue & Broker** | RabbitMQ 4.2 (Quorum task queues, TTL retry queues, Dead-letter exchange) |
+| **Analytics Engine** | ClickHouse 25.12 (`ReplacingMergeTree`, high-throughput lifecycle aggregation) |
+| **AI / LLM Integration** | Google Gemini API (`gemini-3.5-flash-lite`), OpenAI API (`gpt-4.1-mini`), Mock provider |
 | **Frontend Console** | React 19, TypeScript, Vite 7, Tailwind CSS 3, TanStack Query v5, Recharts |
 | **Packaging & Runtime** | uv 0.13.6, Docker Engine, Docker Compose v2, Gunicorn |
 
@@ -103,6 +103,7 @@ For complete technical specifications, see:
 eventflow-ai/
 ├── apps/                        # Django modular applications
 │   ├── analytics/               # ClickHouse sink, migrations, queries, and reports
+│   ├── commerce/                # Orders, inventory, payments, and saga stage handlers
 │   ├── common/                  # Dual auth, middleware, health probes, Prometheus metrics
 │   ├── events/                  # Ingestion endpoints, event models, schema validation
 │   ├── incidents/               # AI incident assistant, evidence builder, LLM adapters
@@ -138,7 +139,7 @@ eventflow-ai/
 
 - **Python:** 3.12
 - **uv:** 0.13.6 or newer (`pip install uv` or install via standalone installer)
-- **Node.js:** 20 LTS or newer with `npm`
+- **Node.js:** 20.19+ or 22.12+ with `npm` (required by Vite 7; CI uses Node 22)
 - **Docker & Docker Compose:** Docker Compose v2 is required for running the local distributed service stack.
 
 ---

@@ -149,7 +149,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Layer 1** | External Client | External Systems / Python SDK | Emits signed domain events with idempotency keys. |
 | | Frontend Dashboard | `frontend/` (React 19 / Vite) | Real-time workspace monitor, saga explorer, commerce catalog, and incident viewer. |
-| **Layer 2** | API Gateway | `api` service (Django 5.1 / Gunicorn) | Dual auth (Bearer + Session), JSON contract enforcement, and REST controllers. |
+| **Layer 2** | API Gateway | `api` service (Django 6.1 / Gunicorn) | Dual auth (Bearer + Session), JSON contract enforcement, and REST controllers. |
 | **Layer 3** | PostgreSQL OLTP | `db` service (`postgres:16.6-bookworm`) | ACID state store for events, sagas, commerce inventory, and transactional outbox. |
 | **Layer 4** | Outbox Publisher | `outbox-publisher` (`publish_outbox.py`) | Background loop leasing unpublished rows via `SKIP LOCKED` and publishing to Kafka. |
 | **Layer 5** | Apache Kafka | `kafka` service (`apache/kafka:4.3.2` KRaft) | Durable, ordered, partitioned streaming log for domain events and lifecycle facts. |

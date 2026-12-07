@@ -22,7 +22,7 @@ Modern, responsive web operations console for **EventFlow AI**, built with **Rea
 ## Local Development Setup
 
 ### 1. Prerequisites
-- **Node.js:** Version 20 LTS or newer
+- **Node.js:** 20.19+ or 22.12+ (required by Vite 7; CI uses Node 22)
 - **npm:** Included with Node.js
 - Running EventFlow AI backend (typically via `docker compose up -d` from repository root)
 
