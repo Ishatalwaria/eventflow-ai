@@ -99,7 +99,7 @@ EventFlow AI rigorously categorizes all exceptions into two distinct categories 
 
 | Error Category | Example Causes | System Behavior |
 | :--- | :--- | :--- |
-| **`TransientProcessingError`** | Database connection timeout, PostgreSQL row lock contention (`OperationalError`), temporary external service unavailability, network partition. | The task is **retried with progressive delay**. Workflow moves to `RETRY_WAIT`. Enqueued to RabbitMQ TTL queues. |
+| **`TransientProcessingError`** | Database connection timeout, PostgreSQL row lock contention (`OperationalError`), temporary external service unavailability, network partition. | The task is **retried with progressive delay**. Workflow moves to `RETRY_WAIT`. Enqueued to RabbitMQ TTL queues. If the last attempt also fails, completed reversible stages are compensated first (for example, a payment timeout releases its inventory reservation), and the workflow ends `DEAD_LETTERED`. |
 | **`PermanentProcessingError`** | Invalid JSON contract, missing business entities, insufficient inventory stock (`OUT_OF_STOCK`), payment card declined (`PAYMENT_DECLINED`), schema mismatch. | The task is **never retried directly**. Reversible actions trigger compensation; then the workflow transitions to `FAILED` or `DEAD_LETTERED`. Message routes to DLQ. |
 
 ---
@@ -123,13 +123,15 @@ EventFlow AI utilizes **RabbitMQ Dead-Letter Exchange TTL Queues**:
 
 When a message exhausts its maximum attempts (`WORKER_MAX_ATTEMPTS = 3`) or encounters a non-recoverable error without compensation:
 
-1. **DLQ Routing**:
+1. **Compensation first (exhausted retries)**:
+   If earlier forward stages have compensations (e.g. `reserve_inventory` → `release_inventory`), the worker enqueues them instead of parking the task. The workflow moves to `COMPENSATING`, undoes those stages, then ends `DEAD_LETTERED`. Its `last_error_code` keeps the original failure (e.g. `PAYMENT_TIMEOUT`). No stock is left reserved by a workflow that can no longer finish. The `eventflow_workflow_dead_letters_total` metric still counts the exhaustion.
+2. **DLQ Routing (nothing to compensate)**:
    The worker publishes the task to `eventflow.dead.x` with routing key `workflow.dead_lettered`. It lands in `eventflow.tasks.dead.q`.
-2. **PostgreSQL Audit State**:
+3. **PostgreSQL Audit State**:
    The workflow state is updated to `DEAD_LETTERED`, recording the terminal `error_code` and `error_detail` in `WorkflowAttempt` and `Workflow`.
-3. **Operator Inspection**:
+4. **Operator Inspection**:
    Operators can view all dead-lettered workflows via `GET /api/v1/dead-letters` or through the Frontend Incident / Workflow views.
-4. **Operator Remediation Actions (`apps/workflows/operations.py`)**:
+5. **Operator Remediation Actions (`apps/workflows/operations.py`)**:
    Operators can issue remediation commands with an `Idempotency-Key`:
    - **Retry (`POST /api/v1/workflows/{id}/retry`)**: Re-enqueues the failed stage to `eventflow.tasks.x` with attempt counter reset.
    - **Replay (`POST /api/v1/workflows/{id}/replay`)**: Re-runs the entire workflow from the initial trigger stage.

@@ -212,6 +212,104 @@ def test_redelivered_compensation_is_not_run_twice(owner, published):
     assert workflow.state == Workflow.State.FAILED
 
 
+def _drive_through_retries(task):
+    """Like _drive, but also runs the scheduled retries (no broker delay in tests)."""
+    decision = None
+    for _ in range(30):
+        decision = process_workflow_task(task)
+        if decision.action not in {"ENQUEUE_NEXT", "ENQUEUE_COMPENSATE", "RETRY"}:
+            return decision
+        task = decision.task
+    raise AssertionError("saga did not settle")
+
+
+def _timed_out_payment_workflow(owner):
+    _event, workflow, task = create_workflow(payment_method_token="timeout_card", on_hand=2)
+    workflow.event.client.owner = owner
+    workflow.event.client.save(update_fields=["owner"])
+    _drive_through_retries(task)
+    workflow.refresh_from_db()
+    return workflow
+
+
+def test_timed_out_payment_releases_stock_and_is_dead_lettered(owner):
+    from apps.commerce.models import Order, PaymentIntent
+
+    workflow = _timed_out_payment_workflow(owner)
+
+    assert workflow.state == Workflow.State.DEAD_LETTERED
+    assert workflow.last_error_code == "PAYMENT_TIMEOUT"
+    stock = _stock(workflow)
+    assert (stock.on_hand, stock.reserved) == (2, 0)
+    assert InventoryReservation.objects.get(workflow=workflow).status == "RELEASED"
+    assert Order.objects.get(workflow=workflow).status == Order.Status.FAILED
+    # Each timed-out attempt's payment intent rolls back with the failed stage.
+    assert not PaymentIntent.objects.filter(workflow=workflow).exists()
+
+
+def test_replayed_timed_out_payment_does_not_leak_stock(owner, published):
+    workflow = _timed_out_payment_workflow(owner)
+    response = _client_for(owner).post(
+        f"/api/v1/workflows/{workflow.id}/replay", HTTP_IDEMPOTENCY_KEY="replay-timeout-1"
+    )
+    assert response.status_code == 200
+    (task,) = published
+    assert task["stage"] == "validate_order"
+
+    _drive_through_retries(task)
+    workflow.refresh_from_db()
+    assert workflow.state == Workflow.State.DEAD_LETTERED
+    assert _stock(workflow).reserved == 0
+    assert not InventoryReservation.objects.filter(workflow=workflow, status="RESERVED").exists()
+
+
+def test_payment_recovery_completes_a_timed_out_order(owner):
+    from apps.commerce.models import Order
+    from apps.events.contracts import EventEnvelopeSerializer
+    from apps.events.services import accept_events
+    from apps.processing.contracts import make_workflow_task
+
+    source = _timed_out_payment_workflow(owner)
+    envelope = EventEnvelopeSerializer(
+        data={
+            "event_type": "payment.recovery.requested",
+            "schema_version": 1,
+            "source": "ops",
+            "idempotency_key": "recover-timeout-1",
+            "occurred_at": "2026-12-08T10:00:00Z",
+            "correlation_id": "recover-timeout",
+            "payload": {
+                "source_workflow_id": str(source.id),
+                "payment_method_token": "ok_card",
+            },
+        }
+    )
+    envelope.is_valid(raise_exception=True)
+    (result,) = accept_events(
+        client=source.event.client, envelopes=[envelope.validated_data], request_id="recover-req"
+    )
+    event = result.event
+    domain_event = {
+        "event_id": str(event.id),
+        "request_id": event.request_id,
+        "workflow_id": str(result.workflow.id),
+        "event_type": event.event_type,
+        "schema_version": event.schema_version,
+        "correlation_id": event.correlation_id,
+        "occurred_at": event.occurred_at.isoformat(),
+        "recorded_at": event.occurred_at.isoformat(),
+        "payload": event.payload,
+    }
+
+    _drive(make_workflow_task(domain_event, result.workflow.id))
+
+    result.workflow.refresh_from_db()
+    assert result.workflow.state == Workflow.State.SUCCEEDED
+    stock = _stock(source)
+    assert (stock.on_hand, stock.reserved) == (1, 0)  # re-reserved, then sold
+    assert Order.objects.get(workflow=source).status == Order.Status.COMPLETED
+
+
 def test_replenishment_workflow_increases_stock():
     from datetime import UTC, datetime
 

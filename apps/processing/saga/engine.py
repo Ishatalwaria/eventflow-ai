@@ -128,6 +128,35 @@ def _next_attempt_number(workflow, stage, direction, *, before):
     return (latest or 0) + 1
 
 
+def _compensation_for_exhausted_forward(workflow, task, stage, direction, attempt):
+    """Undo the completed stages before a forward stage that ran out of retries.
+
+    Without this, a payment that kept timing out left its inventory reservation held
+    indefinitely: the workflow was dead-lettered, cancel refuses terminal workflows,
+    and nothing released the stock. The workflow still ends DEAD_LETTERED, so operators
+    can replay it, but only after compensation has run. Returns None when there is
+    nothing to undo.
+    """
+    if direction != "forward":
+        return None
+    definition = get_definition(workflow.workflow_type)
+    if not definition.compensate_on_permanent_failure:
+        return None
+    chain = definition.compensation_chain(stage)
+    if not chain:
+        return None
+    return _build_task(
+        task,
+        stage=chain[0],
+        direction="compensate",
+        attempt_number=_next_attempt_number(
+            workflow, chain[0], "compensate", before=attempt.started_at
+        ),
+        remaining=chain[1:],
+        terminal_state=Workflow.State.DEAD_LETTERED,
+    )
+
+
 def _record_lifecycle(
     workflow,
     event_type,
@@ -245,6 +274,13 @@ def _decision_for_existing(task, attempt, workflow):
         ):
             chain = definition.compensation_chain(attempt.stage)
             if chain:
+                # Exhausted retries end DEAD_LETTERED after compensating; permanent
+                # failures end FAILED. Must match what the first delivery decided.
+                terminal = (
+                    Workflow.State.DEAD_LETTERED
+                    if attempt.outcome == WorkflowAttempt.Outcome.DEAD_LETTERED
+                    else task.get("terminal_state") or Workflow.State.FAILED
+                )
                 return ProcessingDecision(
                     "ENQUEUE_COMPENSATE",
                     _build_task(
@@ -255,7 +291,7 @@ def _decision_for_existing(task, attempt, workflow):
                             workflow, chain[0], "compensate", before=attempt.started_at
                         ),
                         remaining=chain[1:],
-                        terminal_state=task.get("terminal_state") or Workflow.State.FAILED,
+                        terminal_state=terminal,
                     ),
                     error_code=attempt.error_code,
                     detail=attempt.error_detail,
@@ -377,6 +413,7 @@ def _process_validated_task(task):
                     if result_state not in {
                         Workflow.State.FAILED,
                         Workflow.State.CANCELLED,
+                        Workflow.State.DEAD_LETTERED,
                     }:
                         result_state = Workflow.State.FAILED
             else:
@@ -427,7 +464,17 @@ def _process_validated_task(task):
                 )
         except TransientProcessingError as exc:
             error_code, detail = exc.code, exc.detail
-            if attempt_number >= settings.WORKER_MAX_ATTEMPTS:
+            compensation = (
+                _compensation_for_exhausted_forward(workflow, task, stage, direction, attempt)
+                if attempt_number >= settings.WORKER_MAX_ATTEMPTS
+                else None
+            )
+            if compensation is not None:
+                outcome = WorkflowAttempt.Outcome.DEAD_LETTERED
+                action = "ENQUEUE_COMPENSATE"
+                follow_task = compensation
+                result_state = Workflow.State.COMPENSATING
+            elif attempt_number >= settings.WORKER_MAX_ATTEMPTS:
                 outcome = WorkflowAttempt.Outcome.DEAD_LETTERED
                 action = "DEAD_LETTER"
                 result_state = Workflow.State.DEAD_LETTERED
@@ -453,7 +500,17 @@ def _process_validated_task(task):
             )
             error_code = "WORKER_UNEXPECTED_ERROR"
             detail = "An unexpected processing error occurred."
-            if attempt_number >= settings.WORKER_MAX_ATTEMPTS:
+            compensation = (
+                _compensation_for_exhausted_forward(workflow, task, stage, direction, attempt)
+                if attempt_number >= settings.WORKER_MAX_ATTEMPTS
+                else None
+            )
+            if compensation is not None:
+                outcome = WorkflowAttempt.Outcome.DEAD_LETTERED
+                action = "ENQUEUE_COMPENSATE"
+                follow_task = compensation
+                result_state = Workflow.State.COMPENSATING
+            elif attempt_number >= settings.WORKER_MAX_ATTEMPTS:
                 outcome = WorkflowAttempt.Outcome.DEAD_LETTERED
                 action = "DEAD_LETTER"
                 result_state = Workflow.State.DEAD_LETTERED
@@ -487,7 +544,9 @@ def _process_validated_task(task):
         )
         _transition(workflow, result_state)
         workflow.finished_at = finished_at if result_state in TERMINAL_STATES else None
-        workflow.last_error_code = error_code
+        if error_code or direction != "compensate":
+            # A successful compensation keeps the code of the failure that caused it.
+            workflow.last_error_code = error_code
         workflow.current_stage = stage
         workflow.save(
             update_fields=["finished_at", "last_error_code", "current_stage", "updated_at"]
@@ -528,7 +587,8 @@ def _process_validated_task(task):
             WORKFLOW_ATTEMPTS.labels(stage=stage, outcome=outcome).inc()
             if action == "RETRY":
                 WORKFLOW_RETRIES.labels(stage=stage).inc()
-            if action == "DEAD_LETTER":
+            # Exhausted retries count as a dead letter even when compensation runs first.
+            if action == "DEAD_LETTER" or outcome == WorkflowAttempt.Outcome.DEAD_LETTERED:
                 WORKFLOW_DEAD_LETTERS.labels(
                     stage=stage, error_code=error_code or "UNSPECIFIED"
                 ).inc()

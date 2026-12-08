@@ -224,37 +224,110 @@ def test_transient_worker_failure_confirms_retry_before_ack():
     assert rabbit.retries[0][1] == 0
 
 
-def test_retry_exhaustion_publishes_dead_letter_before_ack():
+def test_payment_timeout_exhaustion_releases_inventory_then_dead_letters_workflow():
     import json
 
-    # Use timeout_card which triggers TransientProcessingError during authorize_payment
+    from apps.commerce.models import InventoryItem, InventoryReservation, Order
+
+    # timeout_card raises TransientProcessingError on every authorize_payment attempt.
     _event, workflow, task = create_workflow(payment_method_token="timeout_card", on_hand=5)
-    # Stage 1: validate_order
     val_decision = process_workflow_task(task)
-    # Stage 2: reserve_inventory
     res_decision = process_workflow_task(val_decision.task)
+    assert InventoryItem.objects.get().reserved == 1
     current_task = res_decision.task
 
     rabbit = FakeRabbitPublisher()
-    expected_actions = ["RETRY", "RETRY", "DEAD_LETTER"]
-
-    for expected_action in expected_actions:
+    for expected_action in ["RETRY", "RETRY", "ENQUEUE_COMPENSATE"]:
         delivery = FakeDelivery(json.dumps(current_task).encode())
-        result = process_rabbit_delivery(
-            delivery,
-            rabbit_publisher=rabbit,
+        assert process_rabbit_delivery(delivery, rabbit_publisher=rabbit) == expected_action
+        assert delivery.ack_count == 1
+        if expected_action == "RETRY":
+            current_task = rabbit.retries[-1][0]
+
+    compensation = rabbit.tasks[-1]
+    assert (compensation["stage"], compensation["direction"]) == ("release_inventory", "compensate")
+    workflow.refresh_from_db()
+    assert workflow.state == Workflow.State.COMPENSATING
+
+    delivery = FakeDelivery(json.dumps(compensation).encode())
+    assert process_rabbit_delivery(delivery, rabbit_publisher=rabbit) == "ACK"
+
+    workflow.refresh_from_db()
+    item = InventoryItem.objects.get()
+    assert workflow.state == Workflow.State.DEAD_LETTERED
+    assert workflow.last_error_code == "PAYMENT_TIMEOUT"
+    assert (item.on_hand, item.reserved) == (5, 0)
+    assert InventoryReservation.objects.get().status == InventoryReservation.Status.RELEASED
+    assert Order.objects.get().status == Order.Status.FAILED
+    # The failure was handled by compensation, so nothing is parked on the dead-letter queue.
+    assert rabbit.dead_letters == []
+    exhausted = WorkflowAttempt.objects.get(stage="authorize_payment", attempt_number=3)
+    assert exhausted.outcome == WorkflowAttempt.Outcome.DEAD_LETTERED
+
+
+def test_redelivered_exhausted_attempt_still_compensates_to_dead_lettered():
+    import json
+
+    from apps.commerce.models import InventoryItem
+
+    _event, workflow, task = create_workflow(payment_method_token="timeout_card", on_hand=5)
+    current_task = process_workflow_task(process_workflow_task(task).task).task
+    rabbit = FakeRabbitPublisher()
+    for _ in range(2):
+        process_rabbit_delivery(
+            FakeDelivery(json.dumps(current_task).encode()), rabbit_publisher=rabbit
         )
-        assert result == expected_action
+        current_task = rabbit.retries[-1][0]
+    process_rabbit_delivery(
+        FakeDelivery(json.dumps(current_task).encode()), rabbit_publisher=rabbit
+    )
+    # The broker redelivers the exhausted attempt before the compensation task runs.
+    process_rabbit_delivery(
+        FakeDelivery(json.dumps(current_task).encode()), rabbit_publisher=rabbit
+    )
+
+    assert len(rabbit.tasks) == 2
+    assert rabbit.tasks[0] == rabbit.tasks[1]
+    process_rabbit_delivery(
+        FakeDelivery(json.dumps(rabbit.tasks[0]).encode()), rabbit_publisher=rabbit
+    )
+    process_rabbit_delivery(
+        FakeDelivery(json.dumps(rabbit.tasks[1]).encode()), rabbit_publisher=rabbit
+    )
+
+    workflow.refresh_from_db()
+    assert workflow.state == Workflow.State.DEAD_LETTERED
+    assert InventoryItem.objects.get().reserved == 0
+    assert WorkflowAttempt.objects.filter(stage="release_inventory").count() == 1
+
+
+def test_retry_exhaustion_with_nothing_to_undo_publishes_dead_letter_before_ack(monkeypatch):
+    import json
+
+    from apps.commerce import stages
+    from apps.processing.errors import TransientProcessingError
+
+    def always_unavailable(**_kwargs):
+        raise TransientProcessingError("INVENTORY_UNAVAILABLE", "Inventory service is down.")
+
+    # reserve_inventory is the first stage with side effects, so nothing precedes it to undo.
+    monkeypatch.setitem(stages.STAGE_HANDLERS, "reserve_inventory", always_unavailable)
+    _event, workflow, task = create_workflow(on_hand=5)
+    current_task = process_workflow_task(task).task
+
+    rabbit = FakeRabbitPublisher()
+    for expected_action in ["RETRY", "RETRY", "DEAD_LETTER"]:
+        delivery = FakeDelivery(json.dumps(current_task).encode())
+        assert process_rabbit_delivery(delivery, rabbit_publisher=rabbit) == expected_action
         assert delivery.ack_count == 1
         if expected_action == "RETRY":
             current_task = rabbit.retries[-1][0]
 
     workflow.refresh_from_db()
     assert workflow.state == Workflow.State.DEAD_LETTERED
-    assert len(rabbit.dead_letters) == 1
     dead_letter_task, error_code, _detail = rabbit.dead_letters[0]
     assert dead_letter_task["attempt_number"] == 3
-    assert error_code == "PAYMENT_TIMEOUT"
+    assert error_code == "INVENTORY_UNAVAILABLE"
 
 
 def test_permanent_business_failure_routes_dead_letter_after_persisting_failure():

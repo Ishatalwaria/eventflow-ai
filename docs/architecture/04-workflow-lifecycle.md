@@ -40,9 +40,9 @@ stateDiagram-v2
     PROCESSING --> QUEUED: MoreStages (Enqueue next stage)
     PROCESSING --> SUCCEEDED: NoMoreStages (All stages complete)
     PROCESSING --> RETRY_WAIT: TransientFailure (Retry count < 3)
-    PROCESSING --> COMPENSATING: PermanentFailure (Saga has reversible stages)
+    PROCESSING --> COMPENSATING: PermanentFailure or attempts exhausted (Saga has reversible stages)
     PROCESSING --> FAILED: PermanentFailure (No compensation required)
-    PROCESSING --> DEAD_LETTERED: Attempts exhausted / Non-compensatable
+    PROCESSING --> DEAD_LETTERED: Attempts exhausted with nothing to compensate
     PROCESSING --> CANCELLED: Operator Cancel Command
 
     RETRY_WAIT --> PROCESSING: RabbitMQ TTL delay expires (5s / 30s)
@@ -56,7 +56,7 @@ stateDiagram-v2
     }
 
     COMPENSATING --> FAILED: AllCompensated (Order marked failed, stock released)
-    COMPENSATING --> DEAD_LETTERED: Compensation handler crashed permanently
+    COMPENSATING --> DEAD_LETTERED: AllCompensated after exhausted retries, or compensation handler crashed permanently
     COMPENSATING --> CANCELLED: Operator Cancelled mid-compensation
 
     %% Operator Interventions on Terminal States
