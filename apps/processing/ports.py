@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Protocol
 
 
@@ -9,8 +10,19 @@ class KafkaRecord(Protocol):
     offset: int
 
 
+@dataclass(frozen=True)
+class PublishRecord:
+    topic: str
+    key: bytes
+    value: bytes
+
+
 class KafkaPublisher(Protocol):
     def publish(self, *, topic: str, key: bytes, value: bytes, timeout: float) -> None: ...
+
+    def publish_batch(self, records: list[PublishRecord], *, timeout: float) -> list[bool]:
+        """Send every record, wait once for delivery, and say which ones Kafka confirmed."""
+        ...
 
     def close(self) -> None: ...
 

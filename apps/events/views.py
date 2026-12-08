@@ -12,6 +12,7 @@ from rest_framework.views import APIView
 from apps.common.pagination import BoundedPageNumberPagination
 from apps.common.parsers import BoundedJSONParser
 from apps.common.scope import get_effective_client, resolve_client_filter
+from apps.common.throttles import EventIngestRateThrottle
 from apps.events.contracts import EventBatchSerializer, EventEnvelopeSerializer
 from apps.events.models import Event
 from apps.events.serializers import (
@@ -41,6 +42,8 @@ class EventAPIBase(APIView):
 
 
 class EventBatchCreateView(EventAPIBase):
+    throttle_classes = [EventIngestRateThrottle]
+
     @extend_schema(
         request=EventBatchSerializer,
         responses={200: EventBatchResponseSerializer},
@@ -72,6 +75,12 @@ class EventCollectionView(generics.ListAPIView):
     parser_classes = [BoundedJSONParser]
     serializer_class = EventListSerializer
     pagination_class = BoundedPageNumberPagination
+
+    def get_throttles(self):
+        # Only ingestion is limited; listing events stays unthrottled.
+        if self.request.method == "POST":
+            return [EventIngestRateThrottle()]
+        return super().get_throttles()
 
     @extend_schema(
         request=EventEnvelopeSerializer,

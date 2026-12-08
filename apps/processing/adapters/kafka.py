@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 from confluent_kafka import Consumer, KafkaError, Producer, TopicPartition
 
-from apps.processing.ports import KafkaPublisher
+from apps.processing.ports import KafkaPublisher, PublishRecord
 from apps.processing.topology import DOMAIN_TOPIC, KAFKA_CONSUMER_GROUP
 
 
@@ -39,18 +39,41 @@ class ConfluentKafkaPublisher(KafkaPublisher):
         )
 
     def publish(self, *, topic, key, value, timeout):
-        delivery = {"error": None}
+        [confirmed] = self.publish_batch([PublishRecord(topic, key, value)], timeout=timeout)
+        if not confirmed:
+            raise KafkaPublishError("Kafka did not confirm the publish before timeout.")
 
-        def on_delivery(error, _message):
-            delivery["error"] = error
+    def publish_batch(self, records, *, timeout):
+        """Queue every record, then flush once, so a batch costs one broker round trip.
 
+        A record counts as confirmed only when its delivery callback reported no error.
+        Records still in flight at the timeout are reported unconfirmed; they may still
+        arrive, which at-least-once delivery allows because consumers deduplicate.
+        """
+        confirmed = [False] * len(records)
+
+        def on_delivery_for(index):
+            def on_delivery(error, _message):
+                confirmed[index] = error is None
+
+            return on_delivery
+
+        for index, record in enumerate(records):
+            try:
+                self._producer.produce(
+                    topic=record.topic,
+                    key=record.key,
+                    value=record.value,
+                    callback=on_delivery_for(index),
+                )
+            except Exception:
+                # BufferError or KafkaException for this record: leave it unconfirmed.
+                continue
         try:
-            self._producer.produce(topic=topic, key=key, value=value, callback=on_delivery)
-            pending = self._producer.flush(timeout)
+            self._producer.flush(timeout)
         except Exception as exc:
             raise KafkaPublishError("Kafka publish failed.") from exc
-        if pending or delivery["error"] is not None:
-            raise KafkaPublishError("Kafka did not confirm the publish before timeout.")
+        return confirmed
 
     def close(self):
         pending = self._producer.flush(10.0)

@@ -4,6 +4,7 @@ import json
 import os
 import time
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -89,15 +90,13 @@ def test_authenticated_event_reaches_terminal_workflow_through_live_brokers():
         assert event_response.data["correlation_id"] == correlation_id
 
         class TemporarilyUnavailablePublisher:
-            def publish(self, **_kwargs):
+            def publish_batch(self, records, *, timeout):
                 raise BrokerUnavailable("Injected one-time Kafka outage.")
 
         class IsolatedTopicPublisher:
-            def publish(self, *, topic, key, value, timeout):
-                kafka_publisher.publish(
-                    topic=INTEGRATION_TOPIC,
-                    key=key,
-                    value=value,
+            def publish_batch(self, records, *, timeout):
+                return kafka_publisher.publish_batch(
+                    [replace(record, topic=INTEGRATION_TOPIC) for record in records],
                     timeout=timeout,
                 )
 

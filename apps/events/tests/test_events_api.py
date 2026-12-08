@@ -3,11 +3,12 @@ from threading import Barrier
 
 import pytest
 from django.conf import settings
-from django.contrib.auth.hashers import check_password, make_password
+from django.contrib.auth.hashers import make_password
 from django.db import close_old_connections, connection
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.common.api_keys import verify_api_secret
 from apps.common.models import APIClient as APIClientModel
 from apps.common.services import create_api_client, revoke_api_client, rotate_api_client
 from apps.events.contracts import EventEnvelopeSerializer
@@ -154,7 +155,7 @@ def test_management_services_create_hash_rotate_and_revoke_credentials():
     assert client.can_view_analytics is True
     first_secret = first_token.split(".", maxsplit=1)[1]
     assert first_secret not in client.secret_hash
-    assert check_password(first_secret, client.secret_hash)
+    assert verify_api_secret(first_secret, client.secret_hash) == (True, False)
 
     second_token = rotate_api_client(client)
     client.refresh_from_db()
@@ -162,8 +163,8 @@ def test_management_services_create_hash_rotate_and_revoke_credentials():
     assert client.can_view_analytics is True
     assert client.rotated_at is not None
     assert second_secret not in client.secret_hash
-    assert check_password(second_secret, client.secret_hash)
-    assert not check_password(first_secret, client.secret_hash)
+    assert verify_api_secret(second_secret, client.secret_hash) == (True, False)
+    assert verify_api_secret(first_secret, client.secret_hash)[0] is False
     assert first_secret != second_secret
 
     revoke_api_client(client)
@@ -400,3 +401,49 @@ def test_concurrent_duplicate_requests_create_one_workflow(api_credentials):
     assert sorted(statuses) == [200, 201]
     assert Event.objects.count() == Workflow.objects.count() == 1
     assert OutboxMessage.objects.count() == ProcessingLog.objects.count() == 1
+
+
+def _limit_event_ingest(monkeypatch, rate):
+    from apps.common.throttles import EventIngestRateThrottle
+
+    monkeypatch.setattr(
+        EventIngestRateThrottle,
+        "THROTTLE_RATES",
+        {**EventIngestRateThrottle.THROTTLE_RATES, "event-ingest": rate},
+    )
+
+
+def test_event_ingestion_is_rate_limited_per_client(api_credentials, monkeypatch):
+    _limit_event_ingest(monkeypatch, "2/minute")
+    _client, token = api_credentials
+    other_client, other_token = create_api_client("other-ingest-client")
+
+    for index in range(2):
+        assert post_event(token, make_event(idempotency_key=f"limit-{index}")).status_code in (
+            200,
+            201,
+        )
+    blocked = post_event(
+        token, {"events": [make_event(idempotency_key="limit-batch")]}, path="/api/v1/events/batch"
+    )
+
+    assert blocked.status_code == 429
+    assert int(blocked["Retry-After"]) >= 1
+    assert not Event.objects.filter(idempotency_key="limit-batch").exists()
+    # Another client has its own window, and reading events is never throttled.
+    assert post_event(other_token, make_event(idempotency_key="other-1")).status_code in (200, 201)
+    listed = APIClient().get("/api/v1/events", HTTP_AUTHORIZATION=f"Bearer {token}")
+    assert listed.status_code == 200
+
+
+def test_legacy_pbkdf2_api_secret_still_works_and_is_upgraded_to_sha256(api_credentials):
+    client, token = api_credentials
+    assert not client.secret_hash.startswith("sha256$")  # a Django password hash
+
+    assert post_event(token, make_event(idempotency_key="legacy-1")).status_code == 201
+    client.refresh_from_db()
+    assert client.secret_hash.startswith("sha256$")
+
+    assert post_event(token, make_event(idempotency_key="legacy-2")).status_code == 201
+    wrong = f"{client.pk}.not-the-secret"
+    assert post_event(wrong, make_event(idempotency_key="legacy-3")).status_code == 401

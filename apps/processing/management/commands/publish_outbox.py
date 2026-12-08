@@ -3,6 +3,7 @@ import time
 
 from django.conf import settings
 from django.core.management.base import BaseCommand
+from django.db import DatabaseError
 
 from apps.common.metrics import start_background_metrics_server
 from apps.common.observability import BROKER_OPERATIONS
@@ -17,7 +18,7 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--once", action="store_true", help="Publish one batch and exit.")
-        parser.add_argument("--batch-size", type=int, default=25)
+        parser.add_argument("--batch-size", type=int, default=100)
         parser.add_argument("--poll-seconds", type=float, default=1.0)
 
     def handle(self, *args, **options):
@@ -31,8 +32,13 @@ class Command(BaseCommand):
             while True:
                 summary = publish_outbox_batch(publisher, batch_size=options["batch_size"])
                 if time.monotonic() >= next_outbox_sample:
-                    oldest_unpublished_summary()
                     next_outbox_sample = time.monotonic() + 15
+                    try:
+                        oldest_unpublished_summary()
+                    except DatabaseError:
+                        # The backlog gauge is advisory. Under heavy load its count can hit
+                        # the statement timeout; that must not stop the relay itself.
+                        logger.warning("Outbox backlog sample failed; skipping this sample")
                 if summary.claimed:
                     logger.info(
                         "Outbox batch claimed=%s published=%s retried=%s dead_lettered=%s",

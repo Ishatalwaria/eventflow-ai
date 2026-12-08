@@ -29,6 +29,13 @@ class OutboxMessage(models.Model):
                 name="outbox_ready_idx",
             ),
             models.Index(fields=["lease_expires_at"], name="outbox_lease_idx"),
+            # Backs the backlog gauge (count and oldest unpublished row). Without it the
+            # gauge scans every published row and hits the statement timeout under load.
+            models.Index(
+                fields=["created_at"],
+                condition=Q(published_at__isnull=True),
+                name="outbox_unpublished_idx",
+            ),
         ]
 
     def __str__(self):

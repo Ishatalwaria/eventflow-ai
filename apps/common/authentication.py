@@ -1,12 +1,12 @@
 import uuid
 
-from django.contrib.auth.hashers import check_password, make_password
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
 from rest_framework.exceptions import AuthenticationFailed
 
+from .api_keys import hash_api_secret, verify_api_secret
 from .models import APIClient
 
-_DUMMY_SECRET_HASH = make_password("invalid-api-client-secret")
+_DUMMY_SECRET_HASH = hash_api_secret("invalid-api-client-secret")
 
 
 class APIClientAuthentication(BaseAuthentication):
@@ -27,10 +27,20 @@ class APIClientAuthentication(BaseAuthentication):
 
         client = APIClient.objects.filter(pk=client_uuid, revoked_at__isnull=True).first()
         if client is None:
-            check_password(secret, _DUMMY_SECRET_HASH)
+            # Do the same hashing work for unknown ids as for known ones.
+            verify_api_secret(secret, _DUMMY_SECRET_HASH)
             raise AuthenticationFailed("Invalid client credentials.")
-        if not check_password(secret, client.secret_hash):
+        matches, needs_upgrade = verify_api_secret(secret, client.secret_hash)
+        if not matches:
             raise AuthenticationFailed("Invalid client credentials.")
+        if needs_upgrade:
+            # Replace a legacy PBKDF2 hash once, so later requests take the fast path.
+            # The filter on the old hash keeps a concurrent rotation from being undone.
+            new_hash = hash_api_secret(secret)
+            APIClient.objects.filter(pk=client.pk, secret_hash=client.secret_hash).update(
+                secret_hash=new_hash
+            )
+            client.secret_hash = new_hash
 
         return client, None
 

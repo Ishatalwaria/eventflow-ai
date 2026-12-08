@@ -53,6 +53,7 @@ env = environ.Env(
     INCIDENT_LLM_RETRY_DELAY_SECONDS=(float, 0.25),
     INCIDENT_SUMMARY_RATE_LIMIT=(int, 5),
     AUTH_RATE_LIMIT=(str, "20/minute"),
+    EVENT_INGEST_RATE_LIMIT=(str, "600/minute"),
     NUM_PROXIES=(int, 0),
     CORS_ALLOWED_ORIGINS=(list, []),
     CSRF_TRUSTED_ORIGINS=(list, []),
@@ -158,7 +159,11 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_PAGINATION_CLASS": "apps.common.pagination.BoundedPageNumberPagination",
     "DEFAULT_THROTTLE_CLASSES": [],
-    "DEFAULT_THROTTLE_RATES": {"incident-summary": "5/hour", "auth": env("AUTH_RATE_LIMIT")},
+    "DEFAULT_THROTTLE_RATES": {
+        "incident-summary": "5/hour",
+        "auth": env("AUTH_RATE_LIMIT"),
+        "event-ingest": env("EVENT_INGEST_RATE_LIMIT"),
+    },
     # Client IPs come from REMOTE_ADDR unless this many trusted proxies append
     # X-Forwarded-For; trusting the header blindly would let callers spoof it.
     "NUM_PROXIES": env("NUM_PROXIES"),

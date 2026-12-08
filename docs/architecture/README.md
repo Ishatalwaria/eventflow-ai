@@ -17,7 +17,7 @@ This directory contains 10 verified architecture diagrams and technical specific
 | **05** | [Retry & Dead-Letter Flow](05-retry-and-dead-letter.md) | Transient retry routing, TTL delay queues, DLQ triage | RabbitMQ Dead-Lettering, Operator Interventions | **Implemented & Verified** |
 | **06** | [Analytics & ClickHouse Data Flow](06-analytics-clickhouse.md) | Event projection, analytical OLAP facts, query boundaries | ClickHouse `ReplacingMergeTree`, Kafka Consumer Group | **Implemented & Verified** |
 | **07** | [AI Operational Intelligence](07-ai-operational-intelligence.md) | Evidence collection, PII redaction, LLM incident root-cause | Gemini 3.8 Flash, OpenAI GPT-4.1-mini, Mock Provider | **Implemented & Verified** |
-| **08** | [Authentication & Security](08-authentication-flow.md) | API client tokens, session auth, tenant isolation filters | PBKDF2 Bearer Tokens, Django Sessions, Query Scoping | **Implemented & Verified** |
+| **08** | [Authentication & Security](08-authentication-flow.md) | API client tokens, session auth, tenant isolation filters | SHA-256 Bearer Tokens, Django Sessions, Query Scoping | **Implemented & Verified** |
 | **09** | [Deployment & Infrastructure](09-deployment-architecture.md) | Docker Compose services, networks, volumes, K8s roadmap | Docker Compose (9 Services), Planned Kubernetes Spec | **Implemented (Compose) / Planned (K8s)** |
 | **10** | [End-to-End Event Lifecycle](10-end-to-end-event-lifecycle.md) | Sequence flow from HTTP client ingress to UI completion | End-to-end execution, compensation, and analytics sync | **Implemented & Verified** |
 

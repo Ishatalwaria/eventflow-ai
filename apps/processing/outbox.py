@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from apps.common.observability import (
@@ -18,6 +18,7 @@ from apps.events.models import Event
 from .adapters.kafka import BrokerUnavailable
 from .contracts import ContractError, encode_message
 from .models import OutboxMessage
+from .ports import PublishRecord
 from .topology import DOMAIN_TOPIC, LIFECYCLE_TOPIC
 
 PUBLISH_TIMEOUT_SECONDS = 10.0
@@ -64,10 +65,15 @@ def _encoded_payload(message):
     raise ContractError("Outbox row has an unsupported topic.")
 
 
-def _mark_published(message, owner):
-    return OutboxMessage.objects.filter(pk=message.pk, lease_owner=owner).update(
+def _mark_published(messages, owner):
+    """Mark every confirmed row published in one statement; returns the rows changed."""
+    if not messages:
+        return 0
+    return OutboxMessage.objects.filter(
+        pk__in=[message.pk for message in messages], lease_owner=owner
+    ).update(
         published_at=timezone.now(),
-        publish_attempts=message.publish_attempts + 1,
+        publish_attempts=F("publish_attempts") + 1,
         lease_owner=None,
         lease_expires_at=None,
         last_error_code="",
@@ -94,27 +100,34 @@ def _record_failure(message, owner, *, error_code, detail, permanent=False):
     ), dead_lettered
 
 
+def _log_context(message):
+    return bind_log_context(
+        event_id=message.payload.get("event_id"),
+        workflow_id=message.payload.get("workflow_id"),
+        correlation_id=message.payload.get("correlation_id"),
+        request_id=message.payload.get("request_id"),
+        trace_id=message.payload.get("request_id"),
+    )
+
+
 def publish_outbox_batch(publisher, *, batch_size=25, owner=None):
+    """Publish one leased batch with a single Kafka flush and one bulk status update."""
     owner = owner or uuid.uuid4()
     messages = claim_outbox_messages(owner=owner, batch_size=batch_size)
-    published = retried = dead_lettered = 0
+    retried = dead_lettered = 0
+
+    sendable, records = [], []
     for message in messages:
-        with bind_log_context(
-            event_id=message.payload.get("event_id"),
-            workflow_id=message.payload.get("workflow_id"),
-            correlation_id=message.payload.get("correlation_id"),
-            request_id=message.payload.get("request_id"),
-            trace_id=message.payload.get("request_id"),
-        ):
-            try:
-                encoded = _encoded_payload(message)
-                publisher.publish(
+        try:
+            records.append(
+                PublishRecord(
                     topic=message.topic,
                     key=str(message.payload["event_id"]).encode("ascii"),
-                    value=encoded,
-                    timeout=PUBLISH_TIMEOUT_SECONDS,
+                    value=_encoded_payload(message),
                 )
-            except ContractError:
+            )
+        except ContractError:
+            with _log_context(message):
                 _changed, terminal = _record_failure(
                     message,
                     owner,
@@ -122,27 +135,39 @@ def publish_outbox_batch(publisher, *, batch_size=25, owner=None):
                     detail="Outbox message failed contract validation.",
                     permanent=True,
                 )
-                OUTBOX_PUBLISHES.labels(
-                    result="dead_lettered", error_code="OUTBOX_INVALID_MESSAGE"
-                ).inc()
-                dead_lettered += int(terminal)
-                continue
-            except BrokerUnavailable:
-                _changed, terminal = _record_failure(
-                    message,
-                    owner,
-                    error_code="KAFKA_UNAVAILABLE",
-                    detail="Kafka did not confirm the outbox publication.",
-                )
-                result = "dead_lettered" if terminal else "retry"
-                OUTBOX_PUBLISHES.labels(result=result, error_code="KAFKA_UNAVAILABLE").inc()
-                dead_lettered += int(terminal)
-                retried += int(not terminal)
-                continue
+            OUTBOX_PUBLISHES.labels(
+                result="dead_lettered", error_code="OUTBOX_INVALID_MESSAGE"
+            ).inc()
+            dead_lettered += int(terminal)
+            continue
+        sendable.append(message)
 
-            if _mark_published(message, owner) == 1:
-                OUTBOX_PUBLISHES.labels(result="published", error_code="").inc()
-                published += 1
+    confirmed = [False] * len(sendable)
+    if sendable:
+        try:
+            confirmed = publisher.publish_batch(records, timeout=PUBLISH_TIMEOUT_SECONDS)
+        except BrokerUnavailable:
+            pass
+
+    delivered = [message for message, ok in zip(sendable, confirmed, strict=True) if ok]
+    for message, ok in zip(sendable, confirmed, strict=True):
+        if ok:
+            continue
+        with _log_context(message):
+            _changed, terminal = _record_failure(
+                message,
+                owner,
+                error_code="KAFKA_UNAVAILABLE",
+                detail="Kafka did not confirm the outbox publication.",
+            )
+        result = "dead_lettered" if terminal else "retry"
+        OUTBOX_PUBLISHES.labels(result=result, error_code="KAFKA_UNAVAILABLE").inc()
+        dead_lettered += int(terminal)
+        retried += int(not terminal)
+
+    published = _mark_published(delivered, owner)
+    if published:
+        OUTBOX_PUBLISHES.labels(result="published", error_code="").inc(published)
 
     return PublishSummary(
         claimed=len(messages),

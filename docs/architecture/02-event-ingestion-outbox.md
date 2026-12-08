@@ -65,24 +65,20 @@ sequenceDiagram
     Note over OutboxWorker,Kafka: Asynchronous Background Loop (Independent of HTTP Request)
     loop Every Poll Interval (0.5s - 2.0s)
         OutboxWorker->>DB: BEGIN Transaction
-        OutboxWorker->>DB: SELECT * FROM outbox_messages<br/>WHERE published_at IS NULL AND dead_lettered_at IS NULL AND available_at <= NOW()<br/>ORDER BY created_at, id LIMIT 25<br/>FOR UPDATE SKIP LOCKED
+        OutboxWorker->>DB: SELECT * FROM outbox_messages<br/>WHERE published_at IS NULL AND dead_lettered_at IS NULL AND available_at <= NOW()<br/>ORDER BY created_at, id LIMIT 100<br/>FOR UPDATE SKIP LOCKED
         DB-->>OutboxWorker: Return Claimed Rows
         OutboxWorker->>DB: UPDATE outbox_messages SET lease_owner=UUID, lease_expires_at=NOW()+60s
         OutboxWorker->>DB: COMMIT Transaction (Lease Secured)
 
-        loop For each claimed message
-            OutboxWorker->>Kafka: publish(topic=DOMAIN_TOPIC, key=event_id, value=encoded_json)
-            
-            alt Kafka Broker Confirms Receipt
-                Kafka-->>OutboxWorker: ACK (Offset Assigned)
-                OutboxWorker->>DB: UPDATE outbox_messages<br/>SET published_at=NOW(), publish_attempts += 1,<br/>lease_owner=NULL, lease_expires_at=NULL<br/>WHERE id=message_id AND lease_owner=UUID
-            else Kafka Broker Unavailable / Timeout
-                Kafka--xOutboxWorker: BrokerUnavailable / Timeout
-                alt attempts < OUTBOX_MAX_ATTEMPTS (12)
-                    OutboxWorker->>DB: UPDATE outbox_messages<br/>SET publish_attempts += 1,<br/>available_at = NOW() + (2^attempts * base_delay),<br/>lease_owner=NULL, lease_expires_at=NULL,<br/>last_error_code='KAFKA_UNAVAILABLE'
-                else attempts >= 12 (Exhausted)
-                    OutboxWorker->>DB: UPDATE outbox_messages<br/>SET dead_lettered_at=NOW(),<br/>lease_owner=NULL, lease_expires_at=NULL,<br/>last_error_code='KAFKA_UNAVAILABLE'
-                end
+        OutboxWorker->>Kafka: produce() every claimed record (key=event_id), then one flush(10s)
+        Kafka-->>OutboxWorker: Per-record delivery callbacks (acks=all)
+        OutboxWorker->>DB: UPDATE outbox_messages<br/>SET published_at=NOW(), publish_attempts += 1,<br/>lease_owner=NULL, lease_expires_at=NULL<br/>WHERE id IN (confirmed ids) AND lease_owner=UUID
+
+        loop For each record Kafka did not confirm
+            alt attempts < OUTBOX_MAX_ATTEMPTS (12)
+                OutboxWorker->>DB: UPDATE outbox_messages<br/>SET publish_attempts += 1,<br/>available_at = NOW() + (2^attempts * base_delay),<br/>lease_owner=NULL, lease_expires_at=NULL,<br/>last_error_code='KAFKA_UNAVAILABLE'
+            else attempts >= 12 (Exhausted)
+                OutboxWorker->>DB: UPDATE outbox_messages<br/>SET dead_lettered_at=NOW(),<br/>lease_owner=NULL, lease_expires_at=NULL,<br/>last_error_code='KAFKA_UNAVAILABLE'
             end
         end
     end

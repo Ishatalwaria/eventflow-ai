@@ -93,8 +93,10 @@ EventFlow AI employs two purpose-built authentication schemes:
 ### 1. Bearer API Client Authentication (`APIClientAuthentication`)
 Designed for **service-to-service automation** (microservices, event producers, automated test runners):
 - **Header Format**: `Authorization: Bearer <client-uuid>.<client-secret>`
-- **Storage Model**: The raw secret is **never stored** in the database. Only its PBKDF2 hash (`secret_hash`) is persisted.
-- **Timing Attack Defense**: If a client UUID does not exist or has been revoked, `APIClientAuthentication` still executes `check_password()` against a precomputed dummy hash (`_DUMMY_SECRET_HASH`). This ensures response time is identical regardless of whether a client ID is valid, thwarting user-enumeration timing attacks.
+- **Storage Model**: The raw secret is **never stored** in the database. Secrets are 256-bit random values (`secrets.token_urlsafe(32)`), so only their SHA-256 digest (`sha256$<hex>`) is persisted. A slow password hash adds no protection for a value that cannot be guessed, and it cost ~370 ms of CPU on every API request (see the [load-test report](../load-test-report.md)). Digests are compared with `hmac.compare_digest`. User passwords keep Django's slow hasher.
+- **Legacy Keys**: Keys created before the switch still have a PBKDF2 hash. They keep working, and the first successful request replaces the stored hash with the SHA-256 digest. Rolling the code back past this change would make upgraded keys invalid, so rotate keys if you ever need to roll back.
+- **Timing Attack Defense**: If a client UUID does not exist or has been revoked, `APIClientAuthentication` still verifies the secret against a precomputed dummy digest (`_DUMMY_SECRET_HASH`), so unknown and known client IDs do the same hashing work.
+- **Rate Limit**: Event ingestion (`POST /api/v1/events`, `POST /api/v1/events/batch`) is limited per client by `EVENT_INGEST_RATE_LIMIT` (default `600/minute`), counted in PostgreSQL so the limit holds across API workers.
 
 ### 2. Session Authentication (`SessionAuthentication`)
 Designed for **interactive human operators** accessing the React SPA:

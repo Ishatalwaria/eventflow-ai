@@ -4,20 +4,19 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.throttling import SimpleRateThrottle
 
-from .models import AuthRateWindow
+from .models import APIClient, AuthRateWindow
 
 
-class AuthRateThrottle(SimpleRateThrottle):
-    """Database-backed per-IP cap for unauthenticated auth endpoints.
+class DatabaseWindowThrottle(SimpleRateThrottle):
+    """Fixed-window rate limit counted in PostgreSQL.
 
     The default cache is per-process, so a cache-backed throttle would multiply the
     limit by the worker count. Counting in PostgreSQL keeps one limit for all workers.
+    Subclasses set ``scope`` and say whose requests are counted together.
     """
 
-    scope = "auth"
-
     def get_cache_key(self, request, view):
-        return self.get_ident(request) or "unknown"
+        raise NotImplementedError
 
     def allow_request(self, request, view):
         if self.rate is None:
@@ -47,3 +46,27 @@ class AuthRateThrottle(SimpleRateThrottle):
 
     def wait(self):
         return self.wait_seconds
+
+
+class AuthRateThrottle(DatabaseWindowThrottle):
+    """Per-IP cap for unauthenticated auth endpoints."""
+
+    scope = "auth"
+
+    def get_cache_key(self, request, view):
+        return self.get_ident(request) or "unknown"
+
+
+class EventIngestRateThrottle(DatabaseWindowThrottle):
+    """Per-caller cap on event ingestion requests, so one client cannot flood the outbox.
+
+    API clients are counted by client id and dashboard sessions by user id. DRF checks
+    throttles after authentication and permissions, so the caller is always known here.
+    """
+
+    scope = "event-ingest"
+
+    def get_cache_key(self, request, view):
+        if isinstance(request.user, APIClient):
+            return f"client:{request.user.pk}"
+        return f"user:{request.user.pk}"

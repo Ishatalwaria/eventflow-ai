@@ -8,7 +8,7 @@
 [![ClickHouse](https://img.shields.io/badge/ClickHouse-25.12-yellow.svg)](https://clickhouse.com/)
 [![License](https://img.shields.io/badge/license-Proprietary-lightgrey.svg)](#project-notice--licensing)
 
-**EventFlow AI** is a production-grade, event-driven workflow orchestration and operational intelligence platform. It combines transactional event ingestion, guaranteed at-least-once message delivery via a PostgreSQL transactional outbox, dual-broker routing (Apache Kafka + RabbitMQ), real-time lifecycle analytics in ClickHouse, and an evidence-grounded AI incident investigation engine.
+**EventFlow AI** is a production-patterned, event-driven workflow orchestration and operational intelligence platform. It applies the patterns production systems rely on (transactional event ingestion, at-least-once delivery through a PostgreSQL transactional outbox, idempotent saga workflows) together with dual-broker routing (Apache Kafka + RabbitMQ), real-time lifecycle analytics in ClickHouse, and an evidence-grounded AI incident investigation engine. It runs as a single-node Docker Compose stack; measured throughput and the known scaling limits are in the [load-test report](docs/load-test-report.md).
 
 ---
 
@@ -59,11 +59,12 @@ For complete technical specifications, see:
 ## Key Features
 
 - **Transactional Event Ingestion:** Atomic ingestion of events, initial workflow state, and outbox messages within a single PostgreSQL ACID transaction. Uniqueness constraints on `(client_id, source, idempotency_key)` guarantee idempotent ingestion under concurrent retries.
-- **Transactional Outbox & Resilient Delivery:** Background publisher leases pending outbox messages using `SELECT ... FOR UPDATE SKIP LOCKED` and publishes to Kafka with synchronous acknowledgment, eliminating distributed dual-write inconsistencies.
+- **Transactional Outbox & Resilient Delivery:** Background publisher leases pending outbox messages using `SELECT ... FOR UPDATE SKIP LOCKED` and publishes each leased batch to Kafka with a single acknowledged flush (`acks=all`, idempotent producer), retrying only the records Kafka did not confirm. This removes distributed dual-write inconsistencies.
 - **Dual-Broker Architecture:** High-throughput event streaming via **Apache Kafka** partitioned by entity key, decoupled into **RabbitMQ** quorum queues for low-latency task execution, exponential backoff TTL retries, and dead-letter queueing (DLQ).
 - **Dual-Tier Authentication & Multi-Tenancy:**
   - *Human Operators:* Web console session authentication via encrypted, `HttpOnly`, `SameSite=Lax` cookies with native CSRF validation.
-  - *Automated Microservices:* Cryptographic Bearer token authentication (`<CLIENT_UUID>.<SECRET>`) stored using PBKDF2/SHA256 password hashing.
+  - *Automated Microservices:* Bearer token authentication (`<CLIENT_UUID>.<SECRET>`). Secrets are 256-bit random values stored as SHA-256 digests and compared in constant time, so checking a key costs microseconds rather than a password hash per request. Older PBKDF2-hashed keys still work and are upgraded on first use.
+  - *Rate Limits:* Login, registration and password reset are limited per IP (`AUTH_RATE_LIMIT`, default `20/minute`). Event ingestion is limited per API client or user (`EVENT_INGEST_RATE_LIMIT`, default `600/minute`; a batch counts as one request). Limits are counted in PostgreSQL, so they hold across all API workers, and exceeding one returns `429` with `Retry-After`.
   - *Data Isolation:* Strict tenant-level scoping across events, workflows, incidents, and operational metrics.
 - **Real-Time & Lifecycle Analytics:**
   - *Tenant-Scoped (PostgreSQL):* Real-time operational aggregates, processing latency percentiles, and current-state summary metrics.
@@ -269,7 +270,7 @@ curl -X POST http://localhost:8000/api/v1/events \
 
 ### Batch Event Ingestion
 
-`POST /api/v1/events/batch` accepts `{ "events": [...] }` (up to 50 events). The entire batch is processed within an atomic database transaction (all-or-nothing rollback on validation or database failure).
+`POST /api/v1/events/batch` accepts `{ "events": [...] }` (up to 50 events). The entire batch is processed within an atomic database transaction (all-or-nothing rollback on validation or database failure). Both ingestion endpoints share the per-client `EVENT_INGEST_RATE_LIMIT`.
 
 ### Inspecting Workflow Progress
 
@@ -452,5 +453,6 @@ EventFlow AI is a personal proprietary project developed for demonstration and o
 - **Event schema support:** Ingestion supports `order.created`, `inventory.replenishment.requested`, and `payment.recovery.requested` (schema version 1). New types need a payload contract and a workflow definition.
 - **Payments:** Authorization uses `LocalPaymentSimulator`. Tokens `ok_`, `fail_`, and `timeout_` are deterministic. No card network or real money movement is involved.
 - **Orchestrator shape:** One workflow worker runs every stage. Compensation is an explicit saga stage, not a separate service.
+- **Throughput ceiling:** On a single-node Compose stack, the single workflow worker caps end-to-end processing at a few events per second, and ingestion is bound by the two gunicorn workers doing per-event inserts. Both scale out (more worker replicas, more API workers, bulk inserts), but this repository doesn't ship that configuration. Measured numbers are in the [load-test report](docs/load-test-report.md).
 - **Trace Context Export:** Structured logging correlates requests using `X-Request-ID` and `X-Trace-ID` across all services, but does not currently export OpenTelemetry distributed trace spans.
 - **Worker Process Health:** Worker daemons report health status through process heartbeat and Prometheus metrics; they do not expose standalone HTTP readiness endpoints.
